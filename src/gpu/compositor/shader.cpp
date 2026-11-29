@@ -620,9 +620,10 @@ vec3 sampleLut3DStrip(sampler2D lut, vec3 rgb, float dimN) {
 // Shader Implementation
 // ==========================================
 
-std::unique_ptr<Shader> Shader::compile(GLenum type, std::string_view source) {
+std::unique_ptr<Shader> Shader::compile(GLenum type, std::string_view source, std::string* errorOut) {
     GLuint id = glCreateShader(type);
     if (!id) {
+        if (errorOut) *errorOut = "glCreateShader returned 0";
         logError("Failed to create OpenGL ES shader of type 0x{:x}", type);
         return nullptr;
     }
@@ -639,6 +640,7 @@ std::unique_ptr<Shader> Shader::compile(GLenum type, std::string_view source) {
         glGetShaderiv(id, GL_INFO_LOG_LENGTH, &logLen);
         std::vector<char> infoLog(static_cast<size_t>(logLen > 1 ? logLen : 256));
         glGetShaderInfoLog(id, static_cast<GLsizei>(infoLog.size()), nullptr, infoLog.data());
+        if (errorOut) *errorOut = infoLog.data();
         logError("Shader compilation failed (type 0x{:x}): {}", type, infoLog.data());
         glDeleteShader(id);
         return nullptr;
@@ -676,14 +678,22 @@ Shader& Shader::operator=(Shader&& other) noexcept {
 // ==========================================
 
 std::unique_ptr<ShaderProgram> ShaderProgram::create(std::string_view vertSource, std::string_view fragSource) {
-    auto vert = Shader::compile(GL_VERTEX_SHADER, vertSource);
+    return createWithError(vertSource, fragSource, nullptr);
+}
+
+std::unique_ptr<ShaderProgram> ShaderProgram::createWithError(
+    std::string_view vertSource,
+    std::string_view fragSource,
+    std::string* errorOut) {
+    auto vert = Shader::compile(GL_VERTEX_SHADER, vertSource, errorOut);
     if (!vert) return nullptr;
 
-    auto frag = Shader::compile(GL_FRAGMENT_SHADER, fragSource);
+    auto frag = Shader::compile(GL_FRAGMENT_SHADER, fragSource, errorOut);
     if (!frag) return nullptr;
 
     GLuint prog = glCreateProgram();
     if (!prog) {
+        if (errorOut) *errorOut = "glCreateProgram returned 0";
         logError("Failed to create OpenGL ES program");
         return nullptr;
     }
@@ -699,7 +709,95 @@ std::unique_ptr<ShaderProgram> ShaderProgram::create(std::string_view vertSource
         glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &logLen);
         std::vector<char> infoLog(static_cast<size_t>(logLen > 1 ? logLen : 256));
         glGetProgramInfoLog(prog, static_cast<GLsizei>(infoLog.size()), nullptr, infoLog.data());
+        if (errorOut) *errorOut = infoLog.data();
         logError("Program linking failed: {}", infoLog.data());
+        glDeleteProgram(prog);
+        return nullptr;
+    }
+
+    return std::make_unique<ShaderProgram>(prog);
+}
+
+std::unique_ptr<ShaderProgram> ShaderProgram::createCompute(
+    std::string_view computeSource,
+    std::string* errorOut) {
+    constexpr GLenum kComputeShader = 0x91B9; // GL_COMPUTE_SHADER
+    auto comp = Shader::compile(kComputeShader, computeSource, errorOut);
+    if (!comp) return nullptr;
+
+    GLuint prog = glCreateProgram();
+    if (!prog) {
+        if (errorOut) *errorOut = "glCreateProgram returned 0";
+        return nullptr;
+    }
+
+    glAttachShader(prog, comp->id());
+    glLinkProgram(prog);
+
+    GLint status = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &status);
+    if (!status) {
+        GLint logLen = 0;
+        glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &logLen);
+        std::vector<char> infoLog(static_cast<size_t>(logLen > 1 ? logLen : 256));
+        glGetProgramInfoLog(prog, static_cast<GLsizei>(infoLog.size()), nullptr, infoLog.data());
+        if (errorOut) *errorOut = infoLog.data();
+        logError("Compute program linking failed: {}", infoLog.data());
+        glDeleteProgram(prog);
+        return nullptr;
+    }
+
+    return std::make_unique<ShaderProgram>(prog);
+}
+
+std::unique_ptr<ShaderProgram> ShaderProgram::createTransformFeedback(
+    std::string_view vertSource,
+    std::span<const std::string> varyings,
+    GLenum bufferMode,
+    std::string* errorOut) {
+    typedef void (*PFNGLTRANSFORMFEEDBACKVARYINGSPROC)(GLuint, GLsizei, const GLchar* const*, GLenum);
+    static auto pfnTfVaryings = reinterpret_cast<PFNGLTRANSFORMFEEDBACKVARYINGSPROC>(
+        eglGetProcAddress("glTransformFeedbackVaryings"));
+    if (!pfnTfVaryings) {
+        if (errorOut) *errorOut = "glTransformFeedbackVaryings unavailable";
+        return nullptr;
+    }
+
+    auto vert = Shader::compile(GL_VERTEX_SHADER, vertSource, errorOut);
+    if (!vert) return nullptr;
+
+    static constexpr std::string_view kDummyFrag300 =
+        "#version 300 es\nprecision mediump float;\nvoid main() {}\n";
+    auto frag = Shader::compile(GL_FRAGMENT_SHADER, kDummyFrag300, errorOut);
+    if (!frag) return nullptr;
+
+    GLuint prog = glCreateProgram();
+    if (!prog) {
+        if (errorOut) *errorOut = "glCreateProgram returned 0";
+        return nullptr;
+    }
+
+    glAttachShader(prog, vert->id());
+    glAttachShader(prog, frag->id());
+
+    std::vector<const char*> cVaryings;
+    cVaryings.reserve(varyings.size());
+    for (const auto& v : varyings) {
+        cVaryings.push_back(v.c_str());
+    }
+    pfnTfVaryings(prog, static_cast<GLsizei>(cVaryings.size()), cVaryings.data(), bufferMode);
+
+    glLinkProgram(prog);
+
+    GLint status = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &status);
+    if (!status) {
+        GLint logLen = 0;
+        glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &logLen);
+        std::vector<char> infoLog(static_cast<size_t>(logLen > 1 ? logLen : 256));
+        glGetProgramInfoLog(prog, static_cast<GLsizei>(infoLog.size()), nullptr, infoLog.data());
+        if (errorOut) *errorOut = infoLog.data();
+        logError("TransformFeedback program linking failed: {}", infoLog.data());
         glDeleteProgram(prog);
         return nullptr;
     }

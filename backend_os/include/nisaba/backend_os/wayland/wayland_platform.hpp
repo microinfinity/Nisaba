@@ -130,9 +130,13 @@ public:
     };
 
     struct ActiveDataSource {
-        wl_data_source* source = nullptr;
-        ClipboardData   data;
+        WaylandPlatformBackend* backend = nullptr;
+        wl_data_source*         source  = nullptr;
+        ClipboardData           data;
+        bool                    is_dnd  = false;
     };
+
+    void destroyDragIcon();
 
 private:
     Platform* owner_ = nullptr;
@@ -199,6 +203,8 @@ private:
     // Outgoing Data Source
     std::unique_ptr<ActiveDataSource> outgoing_selection_source_;
     std::unique_ptr<ActiveDataSource> outgoing_dnd_source_;
+    wl_surface*                       drag_icon_surface_ = nullptr;
+    wl_buffer*                        drag_icon_buffer_  = nullptr;
 
     // Local fallback clipboard buffer
     ClipboardData local_clipboard_;

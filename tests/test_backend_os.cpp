@@ -1,9 +1,19 @@
+#include <atomic>
 #include <cassert>
+#include <chrono>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "nisaba/backend_os/types.hpp"
 #include "nisaba/backend_os/result.hpp"
 #include "nisaba/backend_os/signal.hpp"
+#include "nisaba/backend_os/event_loop.hpp"
 #include "nisaba/backend_os/platform.hpp"
 #include "nisaba/backend_os/window.hpp"
 #include "nisaba/backend_os/app.hpp"
@@ -160,11 +170,170 @@ static void test_app_and_popup() {
     }
 }
 
+static void test_event_loop() {
+    auto ctx = EventContext::create();
+    assert(ctx != nullptr);
+    assert(EventContext::global_default() != nullptr);
+
+    // 1. Thread-default context stack
+    {
+        assert(EventContext::thread_default() == EventContext::global_default());
+        ScopedThreadContext guard(ctx);
+        assert(EventContext::thread_default() == ctx);
+    }
+    assert(EventContext::thread_default() == EventContext::global_default());
+
+    // 2. Priority ordering (High -> Default -> DefaultIdle -> Low)
+    {
+        std::vector<int> order;
+        ctx->add_idle([&]() { order.push_back(4); return DispatchControl::Remove; }, EventPriority::Low);
+        ctx->add_idle([&]() { order.push_back(3); return DispatchControl::Remove; }, EventPriority::DefaultIdle);
+        ctx->add_idle([&]() { order.push_back(2); return DispatchControl::Remove; }, EventPriority::Default);
+        ctx->add_idle([&]() { order.push_back(1); return DispatchControl::Remove; }, EventPriority::High);
+
+        while (ctx->pending()) {
+            ctx->iteration(false);
+        }
+        assert(order.size() == 4);
+        assert(order[0] == 1 && order[1] == 2 && order[2] == 3 && order[3] == 4);
+        std::cout << "[PASS] EventContext priority lane dispatch verified\n";
+    }
+
+    // 3. Repeating & one-shot timers + current_depth/current_source
+    {
+        EventLoop loop(ctx);
+        int ticks = 0;
+        bool once_fired = false;
+        int observed_depth = 0;
+        bool observed_source = false;
+
+        ctx->add_timeout_once(10, [&]() {
+            once_fired = true;
+            observed_depth = EventContext::current_depth();
+            observed_source = (EventContext::current_source() != nullptr);
+        });
+
+        ctx->add_timeout(8, [&]() {
+            ++ticks;
+            if (ticks >= 3) {
+                loop.quit();
+                return DispatchControl::Remove;
+            }
+            return DispatchControl::Continue;
+        });
+
+        loop.run();
+        assert(ticks == 3);
+        assert(once_fired);
+        assert(observed_depth == 1);
+        assert(observed_source);
+        std::cout << "[PASS] EventLoop repeating/one-shot timers and dispatch depth verified\n";
+    }
+
+    // 4. Cross-thread invoke() + wakeup() unblocking a sleeping EventLoop
+    {
+        EventLoop loop(ctx);
+        std::atomic<bool> invoked{false};
+
+        std::thread worker([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            ctx->invoke([&]() {
+                invoked.store(true, std::memory_order_release);
+                loop.quit();
+            });
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        loop.run();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        worker.join();
+
+        assert(invoked.load(std::memory_order_acquire));
+        assert(elapsed_ms < 500);
+        std::cout << "[PASS] EventContext cross-thread invoke/wakeup verified (" << elapsed_ms << "ms)\n";
+    }
+
+    // 5. Custom source with ready_time_us + composite child source
+    {
+        class DeadlineSource final : public EventSource {
+        public:
+            explicit DeadlineSource(std::function<void()> cb) : cb_(std::move(cb)) {}
+            bool prepare(int64_t /*now_us*/, int& out_timeout_ms) override {
+                out_timeout_ms = -1;
+                return false;
+            }
+            bool check(int64_t /*now_us*/) override { return false; }
+            bool dispatch() override {
+                if (cb_) cb_();
+                return DispatchControl::Remove;
+            }
+        private:
+            std::function<void()> cb_;
+        };
+
+        EventLoop loop(ctx);
+        bool parent_dispatched = false;
+        auto parent = std::make_shared<DeadlineSource>([&]() {
+            parent_dispatched = true;
+            loop.quit();
+        });
+        auto child = std::make_shared<DeadlineSource>(nullptr);
+        child->set_ready_time_us(EventContext::monotonic_time_us() + 10'000);  // +10ms
+        parent->add_child_source(child);
+        ctx->attach(parent);
+
+        loop.run();
+        assert(parent_dispatched);
+        std::cout << "[PASS] EventSource ready_time_us & composite child source verified\n";
+    }
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    // 6. Native IoSource watching a real POSIX pipe
+    {
+        int fds[2] = {-1, -1};
+        assert(::pipe(fds) == 0);
+        ::fcntl(fds[0], F_SETFL, ::fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+
+        EventLoop loop(ctx);
+        std::string received;
+
+        ctx->add_io(fds[0], IoCondition::In, [&](std::intptr_t fd, IoCondition revents) {
+            if (has_condition(revents, IoCondition::In)) {
+                char buf[32] = {};
+                const ssize_t n = ::read(static_cast<int>(fd), buf, sizeof(buf) - 1);
+                if (n > 0) {
+                    received.assign(buf, static_cast<size_t>(n));
+                    loop.quit();
+                    return DispatchControl::Remove;
+                }
+            }
+            return DispatchControl::Continue;
+        });
+
+        std::thread writer([write_fd = fds[1]]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const char msg[] = "nisaba-io";
+            [[maybe_unused]] const ssize_t written = ::write(write_fd, msg, std::strlen(msg));
+        });
+
+        loop.run();
+        writer.join();
+        ::close(fds[0]);
+        ::close(fds[1]);
+
+        assert(received == "nisaba-io");
+        std::cout << "[PASS] IoSource native descriptor multiplexing verified\n";
+    }
+#endif
+}
+
 int main() {
     std::cout << "--- Running Nisaba backend_os Unit Tests ---\n";
     test_types();
     test_result();
     test_signal();
+    test_event_loop();
     test_platform();
     test_app_and_popup();
     std::cout << "All backend_os tests passed successfully!\n";

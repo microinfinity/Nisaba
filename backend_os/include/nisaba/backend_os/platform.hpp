@@ -12,6 +12,7 @@
 #include "nisaba/backend_os/toplevel.hpp"
 #include "nisaba/backend_os/output.hpp"
 #include "nisaba/backend_os/permissions.hpp"
+#include "nisaba/backend_os/event_loop.hpp"
 #include <functional>
 #include <memory>
 #include <string>
@@ -49,6 +50,9 @@ public:
     /// Poll and dispatch all pending native OS events.
     /// @return false if the application should quit.
     bool pollEvents();
+
+    /// Access the platform's multiplexed event context.
+    [[nodiscard]] std::shared_ptr<EventContext> eventContext() const;
 
     /// Get high-resolution time in seconds since initialization.
     [[nodiscard]] double getTime() const;

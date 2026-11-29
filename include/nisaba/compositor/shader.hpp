@@ -8,6 +8,7 @@
 #include <GLES2/gl2.h>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -35,7 +36,7 @@ enum ShaderFeatureFlags : uint32_t {
  */
 class Shader {
 public:
-    static std::unique_ptr<Shader> compile(GLenum type, std::string_view source);
+    static std::unique_ptr<Shader> compile(GLenum type, std::string_view source, std::string* errorOut = nullptr);
 
     Shader(GLenum type, GLuint id);
     ~Shader();
@@ -59,6 +60,18 @@ private:
 class ShaderProgram {
 public:
     static std::unique_ptr<ShaderProgram> create(std::string_view vertSource, std::string_view fragSource);
+    static std::unique_ptr<ShaderProgram> createWithError(
+        std::string_view vertSource,
+        std::string_view fragSource,
+        std::string* errorOut);
+    static std::unique_ptr<ShaderProgram> createCompute(
+        std::string_view computeSource,
+        std::string* errorOut = nullptr);
+    static std::unique_ptr<ShaderProgram> createTransformFeedback(
+        std::string_view vertSource,
+        std::span<const std::string> varyings,
+        GLenum bufferMode = 0x8C8C /* GL_INTERLEAVED_ATTRIBS */,
+        std::string* errorOut = nullptr);
 
     ShaderProgram(GLuint programId);
     virtual ~ShaderProgram();

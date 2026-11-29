@@ -2172,7 +2172,8 @@ void draw_pixmap(
     );
     if (!rect) return;
 
-    Transform pattern_ts = Transform::from_translate(static_cast<float>(x), static_cast<float>(y)).post_concat(transform);
+    // fill_rect() post-concatenates `transform` onto p.shader automatically; keep pattern_ts in local space
+    Transform pattern_ts = Transform::from_translate(static_cast<float>(x), static_cast<float>(y));
     Pattern pattern(src, SpreadMode::Pad, paint.quality, paint.opacity, pattern_ts);
 
     Paint p;

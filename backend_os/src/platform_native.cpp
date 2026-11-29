@@ -63,6 +63,7 @@ struct Platform::Impl {
     std::chrono::steady_clock::time_point start_time;
     std::unordered_set<Window*> windows;
     std::string clipboard_buffer;
+    std::shared_ptr<EventContext> event_context = EventContext::global_default();
 
     // ── Backend Selection ────────────────────────────────────────
     bool init() {
@@ -556,6 +557,10 @@ void* Platform::getEGLContext() const {
 #endif
     return nullptr;
 #endif
+}
+
+std::shared_ptr<EventContext> Platform::eventContext() const {
+    return impl_->event_context;
 }
 
 EdgeInsets Platform::getSafeAreaInsets() const {

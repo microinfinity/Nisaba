@@ -26,10 +26,28 @@ namespace {
 #define GL_COLOR_ATTACHMENT1_EXT 0x8CE1
 #endif
 
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+
+#ifndef GL_DEPTH_STENCIL_ATTACHMENT
+#define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
+#endif
+
 bool glExtensionSupported(const char* ext) noexcept {
     const char* exts = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
     if (!exts || !ext) return false;
     return std::strstr(exts, ext) != nullptr;
+}
+
+typedef void (*PFNGLDRAWBUFFERSPROC_LOCAL)(GLsizei n, const GLenum* bufs);
+
+PFNGLDRAWBUFFERSPROC_LOCAL resolveDrawBuffers() noexcept {
+    static auto pfn = reinterpret_cast<PFNGLDRAWBUFFERSPROC_LOCAL>(eglGetProcAddress("glDrawBuffers"));
+    if (!pfn) {
+        pfn = reinterpret_cast<PFNGLDRAWBUFFERSPROC_LOCAL>(eglGetProcAddress("glDrawBuffersEXT"));
+    }
+    return pfn;
 }
 
 } // namespace
@@ -63,7 +81,7 @@ std::shared_ptr<RenderTarget> RenderTarget::fromTexture(std::shared_ptr<Texture>
         return nullptr;
     }
 
-    bool fp16 = drmFormatIsFp16(texture->format());
+    bool fp16 = drmFormatIsFp16(texture->format()) || Texture::isFloatFormat(texture->textureFormat());
     return std::make_shared<RenderTarget>(
         static_cast<int>(texture->width()),
         static_cast<int>(texture->height()),
@@ -122,6 +140,97 @@ std::shared_ptr<RenderTarget> RenderTarget::createOffscreen(int width, int heigh
     if (!rt && preferFp16 && usedFp16) {
         // Fallback to 8-bit if driver rejected FP16 attachment
         return createOffscreen(width, height, false);
+    }
+    return rt;
+}
+
+std::shared_ptr<RenderTarget> RenderTarget::createOffscreenFormat(
+    int width,
+    int height,
+    TextureFormat format,
+    bool withDepth,
+    TextureFilter filter,
+    TextureWrap wrap,
+    bool immutableStorage) {
+    if (width <= 0 || height <= 0) return nullptr;
+
+    auto tex = Texture::create2D(
+        static_cast<uint32_t>(width),
+        static_cast<uint32_t>(height),
+        format,
+        filter,
+        wrap,
+        nullptr,
+        immutableStorage);
+    if (!tex) return nullptr;
+
+    auto rt = fromTexture(std::move(tex));
+    if (!rt) return nullptr;
+
+    if (withDepth && !rt->attachDepthRenderbuffer()) {
+        return nullptr;
+    }
+    return rt;
+}
+
+std::shared_ptr<RenderTarget> RenderTarget::createMrt(
+    std::span<const std::shared_ptr<Texture>> colorTextures,
+    bool withDepth) {
+    if (colorTextures.empty() || colorTextures.size() > 8) return nullptr;
+    if (!colorTextures[0] || !colorTextures[0]->id()) return nullptr;
+
+    const int w = static_cast<int>(colorTextures[0]->width());
+    const int h = static_cast<int>(colorTextures[0]->height());
+
+    GLuint fbo = 0;
+    glGenFramebuffers(1, &fbo);
+    if (!fbo) return nullptr;
+
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+
+    GLenum drawBufs[8]{};
+    for (size_t i = 0; i < colorTextures.size(); ++i) {
+        const auto& t = colorTextures[i];
+        if (!t || !t->id()) {
+            glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+            glDeleteFramebuffers(1, &fbo);
+            return nullptr;
+        }
+        const GLenum attachment = static_cast<GLenum>(GL_COLOR_ATTACHMENT0 + i);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, attachment, GL_TEXTURE_2D, t->id(), 0);
+        drawBufs[i] = attachment;
+    }
+
+    if (auto pfn = resolveDrawBuffers()) {
+        pfn(static_cast<GLsizei>(colorTextures.size()), drawBufs);
+    }
+
+    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        logError("RenderTarget::createMrt FBO incomplete (count={}, status=0x{:x})",
+                 colorTextures.size(), status);
+        glDeleteFramebuffers(1, &fbo);
+        return nullptr;
+    }
+
+    auto rt = std::make_shared<RenderTarget>(
+        w,
+        h,
+        fbo,
+        0,
+        true,
+        nullptr,
+        nullptr,
+        colorTextures[0],
+        Texture::isFloatFormat(colorTextures[0]->textureFormat()));
+    rt->m_colorTextures.assign(colorTextures.begin(), colorTextures.end());
+
+    if (withDepth && !rt->attachDepthRenderbuffer()) {
+        return nullptr;
     }
     return rt;
 }
@@ -229,7 +338,71 @@ RenderTarget::~RenderTarget() {
             glDeleteRenderbuffers(1, &m_rbo);
             m_rbo = 0;
         }
+        if (m_depthRbo) {
+            glDeleteRenderbuffers(1, &m_depthRbo);
+            m_depthRbo = 0;
+        }
     }
+}
+
+bool RenderTarget::attachDepthRenderbuffer() {
+    if (!m_fbo || m_width <= 0 || m_height <= 0) return false;
+    if (m_depthRbo) return true;
+
+    GLuint rbo = 0;
+    glGenRenderbuffers(1, &rbo);
+    if (!rbo) return false;
+
+    GLint prevFbo = 0;
+    GLint prevRbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prevRbo);
+
+    while (glGetError() != GL_NO_ERROR) {}
+    glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, m_width, m_height);
+    if (glGetError() != GL_NO_ERROR) {
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, m_width, m_height);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+    glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prevRbo));
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        logError("RenderTarget::attachDepthRenderbuffer incomplete: 0x{:x}", status);
+        glDeleteRenderbuffers(1, &rbo);
+        return false;
+    }
+
+    m_depthRbo = rbo;
+    return true;
+}
+
+bool RenderTarget::attachDepthTexture(std::shared_ptr<Texture> depthTex) {
+    if (!m_fbo || !depthTex || !depthTex->id()) return false;
+
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+
+    const GLenum attach = (depthTex->textureFormat() == TextureFormat::Depth24Stencil8)
+                              ? GL_DEPTH_STENCIL_ATTACHMENT
+                              : GL_DEPTH_ATTACHMENT;
+    glFramebufferTexture2D(GL_FRAMEBUFFER, attach, GL_TEXTURE_2D, depthTex->id(), 0);
+    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        logError("RenderTarget::attachDepthTexture incomplete: 0x{:x}", status);
+        return false;
+    }
+
+    m_depthTexture = std::move(depthTex);
+    return true;
 }
 
 bool RenderTarget::attachMirrorTexture(std::shared_ptr<Texture> mirrorTex) {

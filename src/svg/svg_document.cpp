@@ -1249,11 +1249,17 @@ struct ParseScope {
 void execute_filter_graph(
     const SvgFilter& filter,
     const PixmapRef& source_graphic,
-    Pixmap& out_result
+    Pixmap& out_result,
+    const Transform& canvas_transform
 ) {
     uint32_t w = source_graphic.width();
     uint32_t h = source_graphic.height();
     if (w == 0 || h == 0) return;
+
+    const float scale_x = std::hypot(canvas_transform.sx, canvas_transform.ky);
+    const float scale_y = std::hypot(canvas_transform.kx, canvas_transform.sy);
+    const float eff_sx = (scale_x > 1e-4f) ? scale_x : 1.0f;
+    const float eff_sy = (scale_y > 1e-4f) ? scale_y : 1.0f;
 
     std::map<std::string, Pixmap> results;
 
@@ -1316,7 +1322,7 @@ void execute_filter_graph(
         switch (prim.type) {
             case SvgFilterPrimitive::Type::GaussianBlur: {
                 cur = get_input(prim.in1, last_ptr);
-                float sigma = std::max(prim.std_dev_x, prim.std_dev_y);
+                float sigma = std::max(prim.std_dev_x * eff_sx, prim.std_dev_y * eff_sy);
                 if (sigma > 0.0f) {
                     auto mut = cur.as_mut();
                     effects::gaussian_blur_pixmap(mut, sigma);
@@ -1326,8 +1332,8 @@ void execute_filter_graph(
             case SvgFilterPrimitive::Type::Offset: {
                 Pixmap src = get_input(prim.in1, last_ptr);
                 Canvas c(cur);
-                c.draw_pixmap(static_cast<int32_t>(std::round(prim.dx)),
-                              static_cast<int32_t>(std::round(prim.dy)),
+                c.draw_pixmap(static_cast<int32_t>(std::round(prim.dx * eff_sx)),
+                              static_cast<int32_t>(std::round(prim.dy * eff_sy)),
                               src.as_ref());
                 break;
             }
@@ -1369,14 +1375,14 @@ void execute_filter_graph(
                         c.set_alpha(a);
                         dp[i] = c.premultiply().to_color_u8();
                     }
-                    float sigma = std::max(prim.std_dev_x, prim.std_dev_y);
+                    float sigma = std::max(prim.std_dev_x * eff_sx, prim.std_dev_y * eff_sy);
                     if (sigma > 0.0f) {
                         auto mut = shadow_opt->as_mut();
                         effects::gaussian_blur_pixmap(mut, sigma);
                     }
                     Canvas c(cur);
-                    c.draw_pixmap(static_cast<int32_t>(std::round(prim.dx)),
-                                  static_cast<int32_t>(std::round(prim.dy)),
+                    c.draw_pixmap(static_cast<int32_t>(std::round(prim.dx * eff_sx)),
+                                  static_cast<int32_t>(std::round(prim.dy * eff_sy)),
                                   shadow_opt->as_ref());
                     c.draw_pixmap(0, 0, src.as_ref());
                 }
@@ -3214,7 +3220,7 @@ void SvgDocument::render_element(Canvas& canvas, const SvgElement& elem, const S
                 const SvgFilter& flt = filters_.at(elem.style.filter_url);
                 auto filtered_pix = Pixmap::allocate(canvas.width(), canvas.height());
                 if (filtered_pix) {
-                    execute_filter_graph(flt, layer_pix->as_ref(), *filtered_pix);
+                    execute_filter_graph(flt, layer_pix->as_ref(), *filtered_pix, canvas.transform());
                     layer_pix = std::move(filtered_pix);
                 }
             }

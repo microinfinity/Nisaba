@@ -83,10 +83,29 @@ private:
     ClipboardData data_;
 };
 
+#define NISABA_DND_HAS_ICON 1
+
+/// Optional RGBA8888 pixel buffer for an OS-level drag icon surface (travels outside window boundaries).
+struct DragIcon {
+    std::vector<uint8_t> rgba;          ///< Tightly packed RGBA8888 (width * height * 4 bytes)
+    int                  width         = 0;
+    int                  height        = 0;
+    int                  hotspot_x     = 0; ///< Cursor hotspot X inside icon (logical px)
+    int                  hotspot_y     = 0; ///< Cursor hotspot Y inside icon (logical px)
+    int                  scale         = 1; ///< Buffer scale factor (1 for 1x, 2 for HiDPI)
+    bool                 premultiplied = true;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return width > 0 && height > 0 &&
+               rgba.size() >= static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    }
+};
+
 /// Data package to be dragged out to external applications or internal widgets.
 struct DragData {
     ClipboardData payload;
     DragAction    allowed_actions = DragAction::Copy;
+    DragIcon      icon;
 };
 
 /// Event dispatched when a drag operation enters the window.

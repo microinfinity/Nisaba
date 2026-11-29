@@ -262,12 +262,32 @@ static void data_source_send_handler(void* data, wl_data_source* /*source*/, con
     close(fd);
 }
 
-static void data_source_cancelled_handler(void* /*data*/, wl_data_source* source) {
+static void data_source_cancelled_handler(void* data, wl_data_source* source) {
+    auto* active_src = static_cast<WaylandPlatformBackend::ActiveDataSource*>(data);
+    if (active_src) {
+        if (active_src->source == source) {
+            active_src->source = nullptr;
+        }
+        if (active_src->is_dnd && active_src->backend) {
+            active_src->backend->destroyDragIcon();
+        }
+    }
     wl_data_source_destroy(source);
 }
 
 static void data_source_dnd_drop_performed_handler(void* /*data*/, wl_data_source* /*source*/) {}
-static void data_source_dnd_finished_handler(void* /*data*/, wl_data_source* /*source*/) {}
+static void data_source_dnd_finished_handler(void* data, wl_data_source* source) {
+    auto* active_src = static_cast<WaylandPlatformBackend::ActiveDataSource*>(data);
+    if (active_src) {
+        if (active_src->source == source) {
+            active_src->source = nullptr;
+        }
+        if (active_src->is_dnd && active_src->backend) {
+            active_src->backend->destroyDragIcon();
+        }
+    }
+    wl_data_source_destroy(source);
+}
 static void data_source_action_handler(void* /*data*/, wl_data_source* /*source*/, uint32_t /*dnd_action*/) {}
 
 static const struct wl_data_source_listener data_source_listener = {
@@ -589,12 +609,17 @@ bool WaylandPlatformBackend::init() {
 }
 
 void WaylandPlatformBackend::shutdown() {
+    destroyDragIcon();
     if (outgoing_selection_source_) {
-        wl_data_source_destroy(outgoing_selection_source_->source);
+        if (outgoing_selection_source_->source) {
+            wl_data_source_destroy(outgoing_selection_source_->source);
+        }
         outgoing_selection_source_.reset();
     }
     if (outgoing_dnd_source_) {
-        wl_data_source_destroy(outgoing_dnd_source_->source);
+        if (outgoing_dnd_source_->source) {
+            wl_data_source_destroy(outgoing_dnd_source_->source);
+        }
         outgoing_dnd_source_.reset();
     }
     if (data_device_) {
@@ -1384,7 +1409,9 @@ void WaylandPlatformBackend::setClipboardData(const ClipboardData& data, Clipboa
     if (!data_device_manager_ || !data_device_) return;
 
     if (outgoing_selection_source_) {
-        wl_data_source_destroy(outgoing_selection_source_->source);
+        if (outgoing_selection_source_->source) {
+            wl_data_source_destroy(outgoing_selection_source_->source);
+        }
         outgoing_selection_source_.reset();
     }
 
@@ -1392,8 +1419,10 @@ void WaylandPlatformBackend::setClipboardData(const ClipboardData& data, Clipboa
     if (!src_obj) return;
 
     outgoing_selection_source_ = std::make_unique<ActiveDataSource>();
+    outgoing_selection_source_->backend = this;
     outgoing_selection_source_->source = src_obj;
     outgoing_selection_source_->data = data;
+    outgoing_selection_source_->is_dnd = false;
 
     wl_data_source_add_listener(src_obj, &data_source_listener, outgoing_selection_source_.get());
 
@@ -1488,13 +1517,28 @@ bool WaylandPlatformBackend::hasClipboardFormat(std::string_view mime_type, Clip
     return local_clipboard_.hasFormat(mime_type);
 }
 
+void WaylandPlatformBackend::destroyDragIcon() {
+    if (drag_icon_surface_) {
+        wl_surface_destroy(drag_icon_surface_);
+        drag_icon_surface_ = nullptr;
+    }
+    if (drag_icon_buffer_) {
+        wl_buffer_destroy(drag_icon_buffer_);
+        drag_icon_buffer_ = nullptr;
+    }
+}
+
 bool WaylandPlatformBackend::startDrag(const DragData& data, DragAction actions) {
     if (!data_device_manager_ || !data_device_ || !pointer_focus_surface_) {
         return false;
     }
 
+    destroyDragIcon();
+
     if (outgoing_dnd_source_) {
-        wl_data_source_destroy(outgoing_dnd_source_->source);
+        if (outgoing_dnd_source_->source) {
+            wl_data_source_destroy(outgoing_dnd_source_->source);
+        }
         outgoing_dnd_source_.reset();
     }
 
@@ -1502,8 +1546,10 @@ bool WaylandPlatformBackend::startDrag(const DragData& data, DragAction actions)
     if (!src_obj) return false;
 
     outgoing_dnd_source_ = std::make_unique<ActiveDataSource>();
+    outgoing_dnd_source_->backend = this;
     outgoing_dnd_source_->source = src_obj;
     outgoing_dnd_source_->data = data.payload;
+    outgoing_dnd_source_->is_dnd = true;
 
     wl_data_source_add_listener(src_obj, &data_source_listener, outgoing_dnd_source_.get());
 
@@ -1516,8 +1562,75 @@ bool WaylandPlatformBackend::startDrag(const DragData& data, DragAction actions)
     if (hasDragAction(actions, DragAction::Move)) wl_actions |= WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
     wl_data_source_set_actions(src_obj, wl_actions);
 
+    // Optional OS-level Wayland drag icon surface (travels with the cursor across all windows)
+    if (compositor_ && shm_ && data.icon.valid()) {
+        const int w = data.icon.width;
+        const int h = data.icon.height;
+        const int stride = w * 4;
+        const size_t size = static_cast<size_t>(stride) * static_cast<size_t>(h);
+
+        int fd = ::memfd_create("nisaba-dnd-icon", MFD_CLOEXEC);
+        if (fd >= 0) {
+            if (::ftruncate(fd, static_cast<off_t>(size)) == 0) {
+                void* mapped = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (mapped != MAP_FAILED) {
+                    const uint8_t* src = data.icon.rgba.data();
+                    auto* dst = static_cast<uint8_t*>(mapped);
+                    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+                    for (size_t i = 0; i < pixels; ++i) {
+                        const uint8_t r = src[i * 4 + 0];
+                        const uint8_t g = src[i * 4 + 1];
+                        const uint8_t b = src[i * 4 + 2];
+                        const uint8_t a = src[i * 4 + 3];
+                        if (data.icon.premultiplied) {
+                            dst[i * 4 + 0] = b;
+                            dst[i * 4 + 1] = g;
+                            dst[i * 4 + 2] = r;
+                            dst[i * 4 + 3] = a;
+                        } else {
+                            dst[i * 4 + 0] = static_cast<uint8_t>((static_cast<uint32_t>(b) * a + 127u) / 255u);
+                            dst[i * 4 + 1] = static_cast<uint8_t>((static_cast<uint32_t>(g) * a + 127u) / 255u);
+                            dst[i * 4 + 2] = static_cast<uint8_t>((static_cast<uint32_t>(r) * a + 127u) / 255u);
+                            dst[i * 4 + 3] = a;
+                        }
+                    }
+                    ::munmap(mapped, size);
+
+                    wl_shm_pool* pool = wl_shm_create_pool(shm_, fd, static_cast<int32_t>(size));
+                    if (pool) {
+                        drag_icon_buffer_ = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+                        wl_shm_pool_destroy(pool);
+                    }
+                }
+            }
+            ::close(fd);
+        }
+
+        if (drag_icon_buffer_) {
+            drag_icon_surface_ = wl_compositor_create_surface(compositor_);
+            if (drag_icon_surface_) {
+                wl_region* empty_region = wl_compositor_create_region(compositor_);
+                if (empty_region) {
+                    wl_surface_set_input_region(drag_icon_surface_, empty_region);
+                    wl_region_destroy(empty_region);
+                }
+            }
+        }
+    }
+
     uint32_t serial = last_pointer_serial_ ? last_pointer_serial_ : last_keyboard_serial_;
-    wl_data_device_start_drag(data_device_, src_obj, pointer_focus_surface_, nullptr /* icon */, serial);
+    wl_data_device_start_drag(data_device_, src_obj, pointer_focus_surface_, drag_icon_surface_, serial);
+
+    if (drag_icon_surface_ && drag_icon_buffer_) {
+        const int scale = data.icon.scale > 1 ? data.icon.scale : 1;
+        if (scale > 1) {
+            wl_surface_set_buffer_scale(drag_icon_surface_, scale);
+        }
+        wl_surface_attach(drag_icon_surface_, drag_icon_buffer_, -data.icon.hotspot_x, -data.icon.hotspot_y);
+        wl_surface_damage(drag_icon_surface_, 0, 0, data.icon.width, data.icon.height);
+        wl_surface_commit(drag_icon_surface_);
+    }
+
     wl_display_flush(display_);
     return true;
 }

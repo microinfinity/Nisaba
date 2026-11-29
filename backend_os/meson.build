@@ -12,6 +12,7 @@ is_wasm    = host_machine.system() == 'emscripten'
 backend_os_deps = []
 backend_os_args = []
 backend_os_sources = files(
+  'src/event_loop.cpp',
   'src/platform_native.cpp',
   'src/window_native.cpp',
   'src/input.cpp',
