@@ -2142,8 +2142,8 @@ inline void blend_solid_darken(PremultipliedColorU8* dst, PremultipliedColorU8 s
         __m128i d_term_lo = _mm_add_epi16(d_lo, s_inv_da_lo);
         __m128i d_term_hi = _mm_add_epi16(d_hi, s_inv_da_hi);
 
-        __m128i min_lo = _mm_min_epu16(s_term_lo, d_term_lo);
-        __m128i min_hi = _mm_min_epu16(s_term_hi, d_term_hi);
+        __m128i min_lo = _mm_min_epi16(s_term_lo, d_term_lo);
+        __m128i min_hi = _mm_min_epi16(s_term_hi, d_term_hi);
 
         __m128i res = _mm_packus_epi16(min_lo, min_hi);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), res);
@@ -2269,8 +2269,8 @@ inline void blend_solid_lighten(PremultipliedColorU8* dst, PremultipliedColorU8 
         __m128i d_term_lo = _mm_add_epi16(d_lo, s_inv_da_lo);
         __m128i d_term_hi = _mm_add_epi16(d_hi, s_inv_da_hi);
 
-        __m128i max_lo = _mm_max_epu16(s_term_lo, d_term_lo);
-        __m128i max_hi = _mm_max_epu16(s_term_hi, d_term_hi);
+        __m128i max_lo = _mm_max_epi16(s_term_lo, d_term_lo);
+        __m128i max_hi = _mm_max_epi16(s_term_hi, d_term_hi);
 
         __m128i res = _mm_packus_epi16(max_lo, max_hi);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), res);

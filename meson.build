@@ -11,9 +11,9 @@ project('nisaba', 'cpp',
 add_project_arguments('-D_USE_MATH_DEFINES', language: ['c', 'cpp'])
 
 cpp_comp = meson.get_compiler('cpp')
- if cpp_comp.has_argument('-march=native')
+if get_option('native_arch') and cpp_comp.has_argument('-march=native')
   add_project_arguments('-march=native', language: ['c', 'cpp'])
- endif
+endif
 
 nisaba_inc = [include_directories('include')]
 

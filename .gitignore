@@ -2,6 +2,11 @@
 third_party/
 # Build directories & compilation artifacts
 build/
+build-v1/
+build-v3/
+build-v4/
+build-hwcaps/
+dist/
 nisaba-layout/build/
 *.o
 *.a

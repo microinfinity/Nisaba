@@ -12,4 +12,5 @@ option('enable_markdown', type : 'boolean', value : true, description : 'Enable 
 option('enable_pdf', type : 'boolean', value : true, description : 'Enable sovereign nisaba-pdf document engine')
 option('enable_compositor', type : 'boolean', value : true, description : 'Enable native Wayland compositor pipeline and DRM/GBM/DMA-BUF hardware support')
 option('enable_orion', type : 'boolean', value : true, description : 'Enable sovereign Orion 3D PBR rendering and physics engine')
+option('native_arch', type : 'boolean', value : true, description : 'Optimize for host CPU with -march=native (disable for portable or glibc-hwcaps builds)')
 
